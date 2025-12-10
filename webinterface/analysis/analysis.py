@@ -241,26 +241,39 @@ def set_outtuples(ip, timewindow):
 def set_timeline_flows(ip, timewindow):
     """
     Set timeline flows of a chosen profile and timewindow.
-    :return: list of timeline flows as set initially in database
+    :return: list of timeline flows from SQLite database
     """
     data = []
     profileid = f"profile_{ip}"
-    if timeline_flows := db.get_all_flows_in_profileid_twid(
-        profileid, timewindow
-    ):
-        for key, value in timeline_flows.items():
-            value = json.loads(value)
-
-            # convert timestamp to date
-            timestamp = value["ts"]
-            dt_obj = ts_to_date(timestamp, seconds=True)
-            value["ts"] = dt_obj
-
-            # limit duration decimals
-            duration = float(value["dur"])
-            value["dur"] = "{:.5f}".format(duration)
-
-            data.append(value)
+    
+    # Get flows from SQLite database
+    flows = db.get_flows_from_sqlite(profileid, timewindow)
+    
+    if flows:
+        for flow in flows:
+            # Create a dictionary with the flow data
+            flow_data = {}
+            
+            # Extract and format the data from SQLite
+            flow_data["ts"] = ts_to_date(flow.get("ts", ""), seconds=True)
+            flow_data["dur"] = "{:.5f}".format(float(flow.get("dur", 0)))
+            flow_data["saddr"] = flow.get("saddr", "")
+            flow_data["sport"] = flow.get("sport", "")
+            flow_data["daddr"] = flow.get("daddr", "")
+            flow_data["dport"] = flow.get("dport", "")
+            flow_data["proto"] = flow.get("proto", "")
+            flow_data["origstate"] = flow.get("state", "")
+            flow_data["state"] = flow.get("state", "")
+            flow_data["pkts"] = flow.get("pkts", "")
+            flow_data["allbytes"] = flow.get("allbytes", "")
+            flow_data["spkts"] = flow.get("spkts", "")
+            flow_data["sbytes"] = flow.get("sbytes", "")
+            flow_data["appproto"] = flow.get("appproto", "")
+            flow_data["type_"] = flow.get("type_", "")
+            flow_data["dir_"] = flow.get("dir_", "")
+            flow_data["uid"] = flow.get("uid", "")
+            
+            data.append(flow_data)
 
     return {"data": data}
 
@@ -386,3 +399,4 @@ def set_evidence_general(ip: str, timewindow: str):
 @analysis.route("/")
 def index():
     return render_template("analysis.html", title="Slips")
+

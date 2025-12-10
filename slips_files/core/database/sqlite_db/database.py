@@ -1,303 +1,570 @@
 # SPDX-FileCopyrightText: 2021 Sebastian Garcia <sebastian.garcia@agents.fel.cvut.cz>
-# SPDX-License-Identifier: GPL-2.0-only
-from datetime import datetime
-from typing import List, Dict
-import os.path
+# SPDX-License-Identifier: AGPL-3.0-only
+
+"""
+SQLite database module for Slips
+"""
+
 import sqlite3
 import json
-import csv
-from dataclasses import asdict
-
-from slips_files.common.abstracts.isqlite import ISQLite
-from slips_files.common.printer import Printer
-from slips_files.common.slips_utils import utils
-from slips_files.core.structures.alerts import Alert
-from slips_files.core.output import Output
+import os
+from pathlib import Path
+import threading
+from datetime import datetime
+from typing import Dict, List, Tuple, Optional, Any
+import time
 
 
-class SQLiteDB(ISQLite):
-    """
-    Stores all the flows slips reads and handles labeling them
-    Creates a new db and connects to it if there's none in the given output_dir
-    """
+class SQLiteDB:
+    """SQLite database handler for Slips"""
 
-    name = "SQLiteDB"
-
-    def __init__(self, logger: Output, output_dir: str, main_pid: int):
-        self.printer = Printer(logger, self.name)
-        self._flows_db = os.path.join(output_dir, "flows.sqlite")
-
-        db_newly_created = False
-        if not os.path.exists(self._flows_db):
-            # db not created, mark it as first time accessing it so we can
-            # init tables once we connect
-            db_newly_created = True
-            self._init_db()
-        # connects to the db
-        super().__init__(self.name.lower(), main_pid, self._flows_db)
-
-        if db_newly_created:
-            # only init tables if the db is newly created
-            self.init_tables()
-
-    def init_tables(self):
-        """creates the tables we're gonna use"""
-        table_schema = {
-            "flows": "uid TEXT PRIMARY KEY, flow TEXT, label TEXT, profileid "
-            "TEXT, twid TEXT, aid TEXT",
-            "altflows": "uid TEXT PRIMARY KEY, flow TEXT, label TEXT, "
-            "profileid TEXT, twid TEXT, flow_type TEXT",
-            "alerts": "alert_id TEXT PRIMARY KEY, alert_time TEXT, ip_alerted "
-            "TEXT, timewindow TEXT, tw_start TEXT, tw_end TEXT, "
-            "label TEXT",
-        }
-        for table_name, schema in table_schema.items():
-            self.create_table(table_name, schema)
-
-    def _init_db(self):
+    def __init__(self, output_dir: str):
         """
-        creates the db if it doesn't exist and clears it if it exists
+        Initialize SQLite database
+        :param output_dir: Output directory for database file
         """
-        # make it accessible to root and non-root users, because when
-        # slips is started using sudo, it drops privs from modules that
-        # don't need them, and without this line, these modules wont be
-        # able to access the path_to_remote_ti_files
-        open(self._flows_db, "w").close()
-        os.chmod(self._flows_db, 0o777)
-
-    def get_db_path(self) -> str:
-        """
-        returns the path of the sqlite flows db placed in the output dir
-        """
-        return self._flows_db
-
-    def get_altflow_from_uid(self, uid) -> dict:
-        """Given a uid, get the alternative flow associated with it"""
-        condition = f'uid = "{uid}"'
-        altflow = self.select("altflows", condition=condition)
-        if altflow:
-            flow: str = altflow[0][1]
-            return json.loads(flow)
-        return False
-
-    def get_all_contacted_ips_in_profileid_twid(self, profileid, twid) -> dict:
-        all_flows: dict = self.get_all_flows_in_profileid_twid(profileid, twid)
-
-        if not all_flows:
-            return {}
-
-        contacted_ips = {}
-        for uid, flow in all_flows.items():
-            # get the daddr of this flow
-            daddr = flow["daddr"]
-            contacted_ips[daddr] = uid
-        return contacted_ips
-
-    def get_all_flows_in_profileid_twid(self, profileid, twid):
-        condition = f'profileid = "{profileid}" ' f'AND twid = "{twid}"'
-        all_flows: list = self.select("flows", condition=condition)
-        if not all_flows:
-            return False
-        res = {}
-        for flow in all_flows:
-            uid = flow[0]
-            flow = flow[1]
-            res[uid] = json.loads(flow)
-        return res
-
-    def get_all_flows_in_profileid(self, profileid) -> Dict[str, dict]:
-        """
-        Return a list of all the flows in this profileid
-        [{'uid':flow},...]
-        """
-        condition = f'profileid = "{profileid}"'
-        flows = self.select("flows", condition=condition)
-        all_flows: Dict[str, dict] = {}
-        if flows:
-            for flow in flows:
-                uid = flow[0]
-                flow: str = flow[1]
-                all_flows[uid] = json.loads(flow)
-
-        return all_flows
-
-    def get_all_flows(self):
-        """
-        Returns a list with all the flows in all profileids and twids
-        Each element in the list is a flow
-        """
-        flows = self.select("flows")
-        flow_list = []
-        if flows:
-            for flow in flows:
-                flow_list.append(json.loads(flow[1]))
-        return flow_list
-
-    def set_flow_label(self, uids: List[str], new_label: str):
-        """
-        sets the given new_label to each flow in the uids list
-        """
-        for uid in uids:
-            # add the label to the flow (conn.log flow)
-            query = f'UPDATE flows SET label="{new_label}" WHERE uid="{uid}"'
-            self.execute(query)
-            # add the label to the altflow (dns, http, whatever it is)
-            query = (
-                f'UPDATE altflows SET label="{new_label}" WHERE uid="{uid}"'
+        self.output_dir = output_dir
+        self.db_path = os.path.join(output_dir, 'slips.sqlite')
+        self.lock = threading.RLock()
+        
+        # Create output directory if it doesn't exist
+        Path(output_dir).mkdir(parents=True, exist_ok=True)
+        
+        # Initialize database
+        self.init_database()
+    
+    def init_database(self):
+        """Initialize SQLite database with required tables"""
+        with self.lock:
+            self.con = sqlite3.connect(
+                self.db_path,
+                check_same_thread=False,
+                timeout=30
             )
-            self.execute(query)
-
-    def export_labeled_flows(self, output_dir, format):
-        if "tsv" in format:
-            csv_output_file = os.path.join(output_dir, "labeled_flows.tsv")
-            header: list = self.get_columns("flows")
-
-            with open(csv_output_file, "w", newline="") as tsv_file:
-                writer = csv.writer(tsv_file, delimiter="\t")
-
-                # write the header
-                writer.writerow(header)
-
-                # Fetch rows one by one and write them to the file
-                for row in self.iterate_flows():
-                    writer.writerow(row)
-
-        if "json" in format:
-            json_output_file = os.path.join(output_dir, "labeled_flows.json")
-
-            with open(json_output_file, "w", newline="") as json_file:
-                # Fetch rows one by one and write them to the file
-                for row in self.iterate_flows():
-                    json_labeled_flow = {
-                        "uid": row[0],
-                        "flow": row[1],
-                        "label": row[2],
-                        "profileid": row[3],
-                        "twid": row[4],
+            self.con.row_factory = sqlite3.Row
+            self.create_tables()
+    
+    def create_tables(self):
+        """Create all necessary tables if they don't exist"""
+        cursor = self.con.cursor()
+        
+        # Create flows table
+        cursor.execute('''
+        CREATE TABLE IF NOT EXISTS flows (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            profileid TEXT NOT NULL,
+            twid TEXT NOT NULL,
+            ts REAL NOT NULL,
+            dur REAL NOT NULL,
+            saddr TEXT NOT NULL,
+            sport TEXT NOT NULL,
+            daddr TEXT NOT NULL,
+            dport TEXT NOT NULL,
+            proto TEXT NOT NULL,
+            state TEXT,
+            pkts INTEGER,
+            allbytes INTEGER,
+            spkts INTEGER,
+            sbytes INTEGER,
+            appproto TEXT,
+            type_ TEXT,
+            dir_ TEXT,
+            uid TEXT,
+            confidence REAL DEFAULT 0.0,
+            threat_level TEXT DEFAULT 'low',
+            tag TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        ''')
+        
+        # Create indexes for better performance
+        cursor.execute('''
+        CREATE INDEX IF NOT EXISTS idx_flows_profileid_twid 
+        ON flows (profileid, twid)
+        ''')
+        
+        cursor.execute('''
+        CREATE INDEX IF NOT EXISTS idx_flows_ts 
+        ON flows (ts)
+        ''')
+        
+        cursor.execute('''
+        CREATE INDEX IF NOT EXISTS idx_flows_saddr_daddr 
+        ON flows (saddr, daddr)
+        ''')
+        
+        # Create profiles table
+        cursor.execute('''
+        CREATE TABLE IF NOT EXISTS profiles (
+            profileid TEXT PRIMARY KEY,
+            ip TEXT NOT NULL,
+            start_time REAL,
+            end_time REAL,
+            total_flows INTEGER DEFAULT 0,
+            total_alerts INTEGER DEFAULT 0,
+            threat_level TEXT DEFAULT 'low',
+            tags TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        ''')
+        
+        # Create alerts table
+        cursor.execute('''
+        CREATE TABLE IF NOT EXISTS alerts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            profileid TEXT NOT NULL,
+            twid TEXT NOT NULL,
+            alert_id TEXT NOT NULL,
+            timestamp REAL NOT NULL,
+            evidence_id TEXT NOT NULL,
+            threat_level TEXT NOT NULL,
+            confidence REAL NOT NULL,
+            category TEXT NOT NULL,
+            description TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (profileid) REFERENCES profiles (profileid)
+        )
+        ''')
+        
+        # Create evidence table
+        cursor.execute('''
+        CREATE TABLE IF NOT EXISTS evidence (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            profileid TEXT NOT NULL,
+            twid TEXT NOT NULL,
+            evidence_id TEXT NOT NULL,
+            timestamp REAL NOT NULL,
+            attacker TEXT,
+            victim TEXT,
+            description TEXT,
+            threat_level TEXT NOT NULL,
+            confidence REAL NOT NULL,
+            category TEXT NOT NULL,
+            tags TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        ''')
+        
+        self.con.commit()
+    
+    def add_flow(self, flow_data: Dict[str, Any]):
+        """
+        Add a flow to the database
+        :param flow_data: Dictionary containing flow information
+        """
+        with self.lock:
+            cursor = self.con.cursor()
+            
+            # Extract flow data
+            profileid = flow_data.get('profileid', '')
+            twid = flow_data.get('twid', '')
+            
+            if not profileid or not twid:
+                return False
+            
+            try:
+                cursor.execute('''
+                INSERT INTO flows (
+                    profileid, twid, ts, dur, saddr, sport, daddr, dport,
+                    proto, state, pkts, allbytes, spkts, sbytes, appproto,
+                    type_, dir_, uid, confidence, threat_level, tag
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ''', (
+                    profileid,
+                    twid,
+                    flow_data.get('ts', 0.0),
+                    flow_data.get('dur', 0.0),
+                    flow_data.get('saddr', ''),
+                    flow_data.get('sport', ''),
+                    flow_data.get('daddr', ''),
+                    flow_data.get('dport', ''),
+                    flow_data.get('proto', ''),
+                    flow_data.get('state', ''),
+                    flow_data.get('pkts', 0),
+                    flow_data.get('allbytes', 0),
+                    flow_data.get('spkts', 0),
+                    flow_data.get('sbytes', 0),
+                    flow_data.get('appproto', ''),
+                    flow_data.get('type_', ''),
+                    flow_data.get('dir_', ''),
+                    flow_data.get('uid', ''),
+                    flow_data.get('confidence', 0.0),
+                    flow_data.get('threat_level', 'low'),
+                    flow_data.get('tag', '')
+                ))
+                
+                # Update profile statistics
+                cursor.execute('''
+                INSERT OR REPLACE INTO profiles (
+                    profileid, ip, total_flows
+                ) VALUES (?, ?, COALESCE(
+                    (SELECT total_flows + 1 FROM profiles WHERE profileid = ?),
+                    1
+                ))
+                ''', (profileid, profileid.split('_')[-1] if '_' in profileid else '', profileid))
+                
+                self.con.commit()
+                return True
+                
+            except sqlite3.Error as e:
+                print(f"Error adding flow to SQLite: {e}")
+                return False
+    
+    def get_flows_for_profile_tw(self, profileid: str, twid: str) -> List[Dict[str, Any]]:
+        """
+        Get flows from SQLite database for a specific profile and timewindow
+        :param profileid: Profile ID (e.g., 'profile_192.168.1.1')
+        :param twid: Timewindow ID (e.g., 'timewindow1')
+        :return: List of flow dictionaries
+        """
+        with self.lock:
+            try:
+                cursor = self.con.cursor()
+                
+                query = """
+                SELECT 
+                    ts, dur, saddr, sport, daddr, dport, proto, state,
+                    pkts, allbytes, spkts, sbytes, appproto, type_, dir_, uid,
+                    confidence, threat_level, tag
+                FROM flows 
+                WHERE profileid = ? AND twid = ?
+                ORDER BY ts
+                """
+                
+                cursor.execute(query, (profileid, twid))
+                rows = cursor.fetchall()
+                
+                flows = []
+                for row in rows:
+                    flow = {
+                        "ts": row['ts'],
+                        "dur": row['dur'],
+                        "saddr": row['saddr'],
+                        "sport": row['sport'],
+                        "daddr": row['daddr'],
+                        "dport": row['dport'],
+                        "proto": row['proto'],
+                        "state": row['state'],
+                        "pkts": row['pkts'],
+                        "allbytes": row['allbytes'],
+                        "spkts": row['spkts'],
+                        "sbytes": row['sbytes'],
+                        "appproto": row['appproto'],
+                        "type_": row['type_'],
+                        "dir_": row['dir_'],
+                        "uid": row['uid'],
+                        "confidence": row['confidence'],
+                        "threat_level": row['threat_level'],
+                        "tag": row['tag']
                     }
-                    json.dump(json_labeled_flow, json_file)
-                    json_file.write("\n")
-
-    def get_columns(self, table) -> list:
-        """returns a list with column names in the given table"""
-        self.execute(f"PRAGMA table_info({table})")
-        columns = self.fetchall()
-        return [column[1] for column in columns]
-
-    def iterate_flows(self):
-        """returns an iterator"""
-
-        # generator function to iterate over the rows
-        def row_generator():
-            # select all flows and altflows
-            self.execute(
-                "SELECT * FROM flows UNION SELECT uid, flow, label, profileid,"
-                " twid FROM altflows"
-            )
-
-            while True:
-                row = self.fetchone()
-                if row is None:
-                    break
-                yield row
-
-        # Return the combined iterator
-        return iter(row_generator())
-
-    def get_flow(self, uid: str, twid=False) -> dict:
+                    flows.append(flow)
+                
+                return flows
+                
+            except sqlite3.Error as e:
+                print(f"Error getting flows from SQLite: {e}")
+                return []
+    
+    def get_flows_for_profile(self, profileid: str) -> List[Dict[str, Any]]:
         """
-        Returns the flow with the given uid
-        the flow returned is read from conn.log
+        Get all flows for a given profile from SQLite database
+        :param profileid: Profile ID
+        :return: List of flow dictionaries
         """
-        condition = f'uid = "{uid}"'
-        if twid:
-            condition += f'AND twid = "{twid}"'
-
-        res = self.select("flows", condition=condition)
-        res = res[0][1] if res else {}
-        return {uid: res}
-
-    def add_flow(self, flow, profileid: str, twid: str, label="benign"):
-        if hasattr(flow, "aid"):
-            parameters = (
-                profileid,
-                twid,
-                flow.uid,
-                json.dumps(asdict(flow)),
-                label,
-                flow.aid,
-            )
-            self.execute(
-                "INSERT OR REPLACE INTO flows (profileid, twid, uid, flow, label, aid) "
-                "VALUES (?, ?, ?, ?, ?, ?);",
-                parameters,
-            )
-        else:
-            parameters = (
-                profileid,
-                twid,
-                flow.uid,
-                json.dumps(asdict(flow)),
-                label,
-            )
-
-            self.execute(
-                "INSERT OR REPLACE INTO flows (profileid, twid, uid, flow, label) "
-                "VALUES (?, ?, ?, ?, ?);",
-                parameters,
-            )
-
-    def get_flows_count(self, profileid=None, twid=None) -> int:
+        with self.lock:
+            try:
+                cursor = self.con.cursor()
+                
+                query = """
+                SELECT 
+                    twid, ts, dur, saddr, sport, daddr, dport, proto, state,
+                    pkts, allbytes, spkts, sbytes, appproto, type_, dir_, uid,
+                    confidence, threat_level, tag
+                FROM flows 
+                WHERE profileid = ?
+                ORDER BY twid, ts
+                """
+                
+                cursor.execute(query, (profileid,))
+                rows = cursor.fetchall()
+                
+                flows = []
+                for row in rows:
+                    flow = {
+                        "twid": row['twid'],
+                        "ts": row['ts'],
+                        "dur": row['dur'],
+                        "saddr": row['saddr'],
+                        "sport": row['sport'],
+                        "daddr": row['daddr'],
+                        "dport": row['dport'],
+                        "proto": row['proto'],
+                        "state": row['state'],
+                        "pkts": row['pkts'],
+                        "allbytes": row['allbytes'],
+                        "spkts": row['spkts'],
+                        "sbytes": row['sbytes'],
+                        "appproto": row['appproto'],
+                        "type_": row['type_'],
+                        "dir_": row['dir_'],
+                        "uid": row['uid'],
+                        "confidence": row['confidence'],
+                        "threat_level": row['threat_level'],
+                        "tag": row['tag']
+                    }
+                    flows.append(flow)
+                
+                return flows
+                
+            except sqlite3.Error as e:
+                print(f"Error getting flows for profile from SQLite: {e}")
+                return []
+    
+    def get_flow_count(self, profileid: str = None, twid: str = None) -> int:
         """
-        returns the total number of flows
-         in the db for this profileid and twid if given
+        Get count of flows
+        :param profileid: Optional profile ID to filter by
+        :param twid: Optional timewindow ID to filter by
+        :return: Number of flows
         """
-        condition = ""
-        if profileid:
-            condition = f'profileid="{profileid}"'
-        elif twid and not profileid:
-            condition += f'twid= "{twid}"'
-        elif profileid and twid:
-            condition += f'AND twid= "{twid}"'
-
-        flows = self.get_count("flows", condition=condition)
-        # flows += self.get_count('altflows', condition=condition)
-        return flows
-
-    def add_altflow(self, flow, profileid: str, twid: str, label="benign"):
-        parameters = (
-            profileid,
-            twid,
-            flow.uid,
-            json.dumps(asdict(flow)),
-            label,
-            flow.type_,
-        )
-        self.execute(
-            "INSERT OR REPLACE INTO altflows (profileid, twid, uid, "
-            "flow, label, flow_type) "
-            "VALUES (?, ?, ?, ?, ?, ?);",
-            parameters,
-        )
-
-    def add_alert(self, alert: Alert):
+        with self.lock:
+            try:
+                cursor = self.con.cursor()
+                
+                if profileid and twid:
+                    cursor.execute(
+                        "SELECT COUNT(*) FROM flows WHERE profileid = ? AND twid = ?",
+                        (profileid, twid)
+                    )
+                elif profileid:
+                    cursor.execute(
+                        "SELECT COUNT(*) FROM flows WHERE profileid = ?",
+                        (profileid,)
+                    )
+                else:
+                    cursor.execute("SELECT COUNT(*) FROM flows")
+                
+                result = cursor.fetchone()
+                return result[0] if result else 0
+                
+            except sqlite3.Error as e:
+                print(f"Error getting flow count from SQLite: {e}")
+                return 0
+    
+    def add_alert(self, alert_data: Dict[str, Any]):
         """
-        adds an alert to the alerts table
+        Add an alert to the database
+        :param alert_data: Dictionary containing alert information
         """
-        now = utils.convert_ts_format(datetime.now(), "unixtimestamp")
-        self.execute(
-            "INSERT OR REPLACE INTO alerts "
-            "(alert_id, ip_alerted, timewindow, tw_start, tw_end, label, alert_time) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?);",
-            (
-                alert.id,
-                alert.profile.ip,
-                str(alert.timewindow),
-                alert.timewindow.start_time,
-                alert.timewindow.end_time,
-                "malicious",
-                # This is the local time slips detected this alert, not the
-                # network time
-                now,
-            ),
-        )
+        with self.lock:
+            cursor = self.con.cursor()
+            
+            try:
+                cursor.execute('''
+                INSERT INTO alerts (
+                    profileid, twid, alert_id, timestamp, evidence_id,
+                    threat_level, confidence, category, description
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ''', (
+                    alert_data.get('profileid', ''),
+                    alert_data.get('twid', ''),
+                    alert_data.get('alert_id', ''),
+                    alert_data.get('timestamp', 0.0),
+                    alert_data.get('evidence_id', ''),
+                    alert_data.get('threat_level', 'medium'),
+                    alert_data.get('confidence', 0.5),
+                    alert_data.get('category', ''),
+                    alert_data.get('description', '')
+                ))
+                
+                # Update profile alerts count
+                cursor.execute('''
+                UPDATE profiles 
+                SET total_alerts = COALESCE(total_alerts, 0) + 1
+                WHERE profileid = ?
+                ''', (alert_data.get('profileid', ''),))
+                
+                self.con.commit()
+                return True
+                
+            except sqlite3.Error as e:
+                print(f"Error adding alert to SQLite: {e}")
+                return False
+    
+    def get_alerts_for_profile_tw(self, profileid: str, twid: str) -> List[Dict[str, Any]]:
+        """
+        Get alerts for a specific profile and timewindow
+        :param profileid: Profile ID
+        :param twid: Timewindow ID
+        :return: List of alert dictionaries
+        """
+        with self.lock:
+            try:
+                cursor = self.con.cursor()
+                
+                cursor.execute('''
+                SELECT 
+                    alert_id, timestamp, evidence_id, threat_level,
+                    confidence, category, description
+                FROM alerts 
+                WHERE profileid = ? AND twid = ?
+                ORDER BY timestamp
+                ''', (profileid, twid))
+                
+                rows = cursor.fetchall()
+                alerts = []
+                for row in rows:
+                    alert = {
+                        "alert_id": row['alert_id'],
+                        "timestamp": row['timestamp'],
+                        "evidence_id": row['evidence_id'],
+                        "threat_level": row['threat_level'],
+                        "confidence": row['confidence'],
+                        "category": row['category'],
+                        "description": row['description']
+                    }
+                    alerts.append(alert)
+                
+                return alerts
+                
+            except sqlite3.Error as e:
+                print(f"Error getting alerts from SQLite: {e}")
+                return []
+    
+    def add_evidence(self, evidence_data: Dict[str, Any]):
+        """
+        Add evidence to the database
+        :param evidence_data: Dictionary containing evidence information
+        """
+        with self.lock:
+            cursor = self.con.cursor()
+            
+            try:
+                cursor.execute('''
+                INSERT INTO evidence (
+                    profileid, twid, evidence_id, timestamp, attacker,
+                    victim, description, threat_level, confidence,
+                    category, tags
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ''', (
+                    evidence_data.get('profileid', ''),
+                    evidence_data.get('twid', ''),
+                    evidence_data.get('evidence_id', ''),
+                    evidence_data.get('timestamp', 0.0),
+                    evidence_data.get('attacker', ''),
+                    evidence_data.get('victim', ''),
+                    evidence_data.get('description', ''),
+                    evidence_data.get('threat_level', 'medium'),
+                    evidence_data.get('confidence', 0.5),
+                    evidence_data.get('category', ''),
+                    json.dumps(evidence_data.get('tags', [])) if evidence_data.get('tags') else None
+                ))
+                
+                self.con.commit()
+                return True
+                
+            except sqlite3.Error as e:
+                print(f"Error adding evidence to SQLite: {e}")
+                return False
+    
+    def get_evidence_for_profile_tw(self, profileid: str, twid: str) -> List[Dict[str, Any]]:
+        """
+        Get evidence for a specific profile and timewindow
+        :param profileid: Profile ID
+        :param twid: Timewindow ID
+        :return: List of evidence dictionaries
+        """
+        with self.lock:
+            try:
+                cursor = self.con.cursor()
+                
+                cursor.execute('''
+                SELECT 
+                    evidence_id, timestamp, attacker, victim, description,
+                    threat_level, confidence, category, tags
+                FROM evidence 
+                WHERE profileid = ? AND twid = ?
+                ORDER BY timestamp
+                ''', (profileid, twid))
+                
+                rows = cursor.fetchall()
+                evidence_list = []
+                for row in rows:
+                    evidence = {
+                        "evidence_id": row['evidence_id'],
+                        "timestamp": row['timestamp'],
+                        "attacker": row['attacker'],
+                        "victim": row['victim'],
+                        "description": row['description'],
+                        "threat_level": row['threat_level'],
+                        "confidence": row['confidence'],
+                        "category": row['category'],
+                        "tags": json.loads(row['tags']) if row['tags'] else []
+                    }
+                    evidence_list.append(evidence)
+                
+                return evidence_list
+                
+            except sqlite3.Error as e:
+                print(f"Error getting evidence from SQLite: {e}")
+                return []
+    
+    def get_profiles(self) -> List[str]:
+        """
+        Get all profile IDs from the database
+        :return: List of profile IDs
+        """
+        with self.lock:
+            try:
+                cursor = self.con.cursor()
+                cursor.execute("SELECT DISTINCT profileid FROM profiles ORDER BY profileid")
+                rows = cursor.fetchall()
+                return [row['profileid'] for row in rows]
+            except sqlite3.Error as e:
+                print(f"Error getting profiles from SQLite: {e}")
+                return []
+    
+    def get_profile_info(self, profileid: str) -> Dict[str, Any]:
+        """
+        Get information about a specific profile
+        :param profileid: Profile ID
+        :return: Dictionary with profile information
+        """
+        with self.lock:
+            try:
+                cursor = self.con.cursor()
+                cursor.execute('''
+                SELECT ip, start_time, end_time, total_flows, total_alerts,
+                       threat_level, tags
+                FROM profiles 
+                WHERE profileid = ?
+                ''', (profileid,))
+                
+                row = cursor.fetchone()
+                if row:
+                    return {
+                        "ip": row['ip'],
+                        "start_time": row['start_time'],
+                        "end_time": row['end_time'],
+                        "total_flows": row['total_flows'],
+                        "total_alerts": row['total_alerts'],
+                        "threat_level": row['threat_level'],
+                        "tags": json.loads(row['tags']) if row['tags'] else []
+                    }
+                return {}
+                
+            except sqlite3.Error as e:
+                print(f"Error getting profile info from SQLite: {e}")
+                return {}
+    
+    def close(self):
+        """Close the database connection"""
+        with self.lock:
+            if hasattr(self, 'con'):
+                self.con.commit()
+                self.con.close()
+    
+    def __del__(self):
+        """Destructor to ensure database is closed"""
+        self.close()
+

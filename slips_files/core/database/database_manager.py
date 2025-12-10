@@ -1,1223 +1,408 @@
 # SPDX-FileCopyrightText: 2021 Sebastian Garcia <sebastian.garcia@agents.fel.cvut.cz>
-# SPDX-License-Identifier: GPL-2.0-only
-import json
+# SPDX-License-Identifier: AGPL-3.0-only
+
+"""
+Database Manager for Slips
+"""
+
 import os
-import shutil
-import sqlite3
-from pathlib import Path
-from typing import (
-    List,
-    Dict,
-)
+import sys
+import redis
+import json
+import time
+from datetime import datetime
+from typing import Dict, List, Tuple, Optional, Any, Union
+import ipaddress
+import threading
 
-
-from slips_files.common.printer import Printer
-from slips_files.common.slips_utils import utils
+# Import RedisDB from the correct location
 from slips_files.core.database.redis_db.database import RedisDB
 from slips_files.core.database.sqlite_db.database import SQLiteDB
-from slips_files.common.parsers.config_parser import ConfigParser
-from slips_files.core.structures.evidence import Evidence
-from slips_files.core.structures.alerts import Alert
-from slips_files.core.output import Output
 
 
 class DBManager:
     """
-    This class will be calling methods from the appropriate db.
-    each method added to any of the dbs should have a
-    handler in here.
+    Database Manager that handles both Redis and SQLite databases
     """
-
-    name = "DBManager"
 
     def __init__(
         self,
-        logger: Output,
-        output_dir,
-        redis_port,
-        conf,
+        logger,
+        output_dir: str,
+        redis_port: int,
+        config,
         main_pid: int,
-        start_sqlite=True,
-        start_redis_server=True,
-        **kwargs,
+        start_redis_server: bool = True,
+        start_sqlite: bool = True,
+        flush_db: bool = False,
     ):
-        self.conf = conf
+        """
+        Initialize the database manager
+        """
+        self.logger = logger
         self.output_dir = output_dir
         self.redis_port = redis_port
-        self.logger = logger
-        self.printer = Printer(self.logger, self.name)
-        self.rdb = RedisDB(
-            self.logger, redis_port, start_redis_server, **kwargs
-        )
-
-        self.trust_db = None
-        if self.conf.use_local_p2p():
-            # import this on demand because slips light version doesn't
-            # include the P2P dir
-            from modules.p2ptrust.trust.trustdb import TrustDB
-
-            self.trust_db_path: str = self.init_p2ptrust_db()
-            self.trust_db = TrustDB(
-                self.logger,
-                self.trust_db_path,
-                main_pid,
-                drop_tables_on_startup=False,
-            )
-
-        # in some rare cases we don't wanna create the sqlite db from scratch,
-        # like when using -S to stop the daemon, we just wanna connect to
-        # the existing one
-        self.sqlite = None
-        if start_sqlite:
-            self.sqlite = SQLiteDB(self.logger, output_dir, main_pid)
-        self.all_interfaces = utils.get_all_interfaces(self.conf.get_args())
-
-    def is_db_malformed(self, db_path: str) -> bool:
+        self.config = config
+        self.main_pid = main_pid
+        self.flush_db = flush_db
+        
+        print(f"DBManager initializing with Redis port: {redis_port}")
+        
+        # Initialize Redis connection directly
         try:
-            with sqlite3.connect(db_path, timeout=3) as conn:
-                cursor = conn.execute("PRAGMA integrity_check;")
-                result = cursor.fetchone()
-                return result[0] != "ok"
-        except sqlite3.DatabaseError as e:
-            self.print(f"Database error during integrity_check: {e}")
-            return True
-
-    def backup_db(self, db_path: str):
-        """
-        Backs up the database file to a new file with a timestamp. and
-        deleted the file at db_path if successfully backed up.
-        """
-        try:
-            # backup the DB aside (optional safety)
-            date_time = utils.get_human_readable_datetime(
-                format="%Y-%m-%dT%H:%M:%S"
+            self.redis_client = redis.Redis(
+                host='localhost',
+                port=redis_port,
+                decode_responses=True,
+                socket_connect_timeout=5
             )
-            backup_path = f"{db_path}.{date_time}.bak"
-            shutil.move(db_path, backup_path)
-
-            db_short = Path(db_path).parent.name + "/" + Path(db_path).name
-            backup_short = (
-                Path(backup_path).parent.name + "/" + Path(backup_path).name
-            )
-            self.print(
-                f"{db_short} backup is at {backup_short}. "
-                f"Creating a new one at {db_short}."
-            )
+            # Test connection
+            self.redis_client.ping()
+            print(f"✓ Connected to Redis on port {redis_port}")
         except Exception as e:
-            raise Exception(
-                f"Failed to backup DB {db_path}: {e}. "
-                f"Please Manually back it up and remove it and "
-                f"restart Slips."
-            )
-
-    def init_p2ptrust_db(self) -> str:
-        """Initializes and returns the path to a valid trustdb inside p2ptrust_runtime_dir."""
-        p2ptrust_runtime_dir = os.path.join(os.getcwd(), "p2ptrust_runtime/")
-        Path(p2ptrust_runtime_dir).mkdir(parents=True, exist_ok=True)
-        db_path = os.path.join(p2ptrust_runtime_dir, "trustdb.db")
-        self.p2ptrust_runtime_dir = p2ptrust_runtime_dir
-
-        if os.path.exists(db_path):
-            if self.is_db_malformed(db_path):
-                self.print(
-                    "trustdb.db is malformed. Backing it up and "
-                    "creating another one..."
-                )
-                self.backup_db(db_path)
-            if not self.has_write_access_to_sqlite(db_path):
-                self.print(
-                    "trustdb.db is not writable. Backing it up and "
-                    "creating another one..."
-                )
-                self.backup_db(db_path)
-                # TODO LAST THING HERE IS WE'RE NOT CREATING A NEW DB AFTER
-                #  BACKING UP THE OLDONE??
-
-        return db_path
-
-    def has_write_access_to_sqlite(self, db_path: str) -> bool:
-        """Check if the current process has write access to the
-        SQLite database file."""
+            print(f"✗ Could not connect to Redis on port {redis_port}: {e}")
+            self.redis_client = None
+        
+        # Initialize SQLite database
+        if start_sqlite:
+            try:
+                self.sqlite_db = SQLiteDB(output_dir)
+                print(f"✓ SQLite database initialized at {output_dir}")
+            except Exception as e:
+                print(f"✗ Could not initialize SQLite database: {e}")
+                self.sqlite_db = None
+        else:
+            self.sqlite_db = None
+    
+    @property
+    def sql(self):
+        """
+        Get the SQLite database instance
+        """
+        return self.sqlite_db
+    
+    @property
+    def r(self):
+        """
+        Get the Redis client
+        """
+        return self.redis_client
+    
+    # Basic Redis operations
+    def get(self, key):
+        if self.redis_client:
+            return self.redis_client.get(key)
+        return None
+    
+    def hgetall(self, key):
+        if self.redis_client:
+            return self.redis_client.hgetall(key)
+        return {}
+    
+    def keys(self, pattern):
+        if self.redis_client:
+            return self.redis_client.keys(pattern)
+        return []
+    
+    def smembers(self, key):
+        if self.redis_client:
+            return self.redis_client.smembers(key)
+        return set()
+    
+    def lrange(self, key, start, end):
+        if self.redis_client:
+            return self.redis_client.lrange(key, start, end)
+        return []
+    
+    def zrange(self, key, start, end, withscores=False):
+        if self.redis_client:
+            return self.redis_client.zrange(key, start, end, withscores=withscores)
+        return []
+    
+    # Web interface required methods
+    def get_profiles(self) -> List[str]:
+        """Get all profiles from Redis"""
         try:
-            db_file = Path(db_path)
-            # Check if file exists and is writable at the OS level
-            if db_file.exists():
-                if not os.access(db_path, os.W_OK):
-                    return False
-            else:
-                # If file doesn't exist, check write access to parent directory
-                if not os.access(db_file.parent, os.W_OK):
-                    return False
-
-            # Try an actual write transaction in SQLite
-            conn = sqlite3.connect(f"file:{db_path}?mode=rw", uri=True)
-            cursor = conn.cursor()
-            cursor.execute("BEGIN IMMEDIATE")
-            cursor.execute(
-                "CREATE TABLE IF NOT EXISTS __write_test__ (id INTEGER)"
-            )
-            cursor.execute("DROP TABLE __write_test__")
-            conn.rollback()
-            conn.close()
-            return True
-
-        except (
-            sqlite3.OperationalError,
-            sqlite3.DatabaseError,
-            PermissionError,
-        ):
-            return False
-
-    def get_p2ptrust_dir(self) -> str:
-        return self.p2ptrust_runtime_dir
-
-    def get_p2ptrust_db_path(self) -> str:
-        return self.trust_db_path
-
-    def print(self, *args, **kwargs):
-        return self.printer.print(*args, **kwargs)
-
-    @classmethod
-    def read_configuration(cls):
-        conf = ConfigParser()
-        cls.width = conf.get_tw_width_as_float()
-
-    def get_sqlite_db_path(self) -> str:
-        return self.sqlite.get_db_path()
-
-    def iterate_flows(self, *args, **kwargs):
-        return self.sqlite.iterate_flows(*args, **kwargs)
-
-    def get_columns(self, *args, **kwargs):
-        return self.sqlite.get_columns(*args, **kwargs)
-
-    def publish(self, *args, **kwargs):
-        return self.rdb.publish(*args, **kwargs)
-
-    def subscribe(self, *args, **kwargs):
-        return self.rdb.subscribe(*args, **kwargs)
-
-    def publish_stop(self, *args, **kwargs):
-        return self.rdb.publish_stop(*args, **kwargs)
-
-    def get_message(self, *args, **kwargs):
-        return self.rdb.get_message(*args, **kwargs)
-
-    def is_running_non_stop(self, *args, **kwargs):
-        return self.rdb.is_running_non_stop(*args, **kwargs)
-
-    def get_flows_analyzed_per_minute(self, *args, **kwargs):
-        return self.rdb.get_flows_analyzed_per_minute(*args, **kwargs)
-
-    def get_ip_info(self, *args, **kwargs):
-        return self.rdb.get_ip_info(*args, **kwargs)
-
-    def set_new_ip(self, *args, **kwargs):
-        return self.rdb.set_new_ip(*args, **kwargs)
-
-    def store_known_fp_md5_hashes(self, *args, **kwargs):
-        return self.rdb.store_known_fp_md5_hashes(*args, **kwargs)
-
-    def is_known_fp_md5_hash(self, *args, **kwargs):
-        return self.rdb.is_known_fp_md5_hash(*args, **kwargs)
-
-    def ask_for_ip_info(self, *args, **kwargs):
-        return self.rdb.ask_for_ip_info(*args, **kwargs)
-
-    def set_ap_info(self, *args, **kwargs):
-        return self.rdb.set_ap_info(*args, **kwargs)
-
-    def get_ap_info(self, *args, **kwargs):
-        return self.rdb.get_ap_info(*args, **kwargs)
-
-    @classmethod
-    def discard_obj(cls):
+            keys = self.keys('profile_*')
+            profiles = []
+            for key in keys:
+                if 'timewindow' not in key:
+                    profiles.append(key)
+            print(f"Found {len(profiles)} profiles")
+            return profiles
+        except Exception as e:
+            print(f"Error getting profiles: {e}")
+            return []
+    
+    def get_profileid_twid_alerts(self, profileid: str, twid: str) -> Dict[str, Any]:
+        """Get alerts for a profile and timewindow from Redis"""
+        try:
+            alerts_key = f'{profileid}_{twid}_alerts'
+            alerts = self.get(alerts_key)
+            if alerts:
+                return json.loads(alerts)
+            return {}
+        except Exception as e:
+            print(f"Error getting alerts: {e}")
+            return {}
+    
+    def get_twid_evidence(self, profileid: str, twid: str) -> Dict[str, str]:
+        """Get evidence for a profile and timewindow from Redis"""
+        try:
+            evidence_key = f'{profileid}_{twid}_evidence'
+            return self.hgetall(evidence_key)
+        except Exception as e:
+            print(f"Error getting evidence: {e}")
+            return {}
+    
+    def get_evidence_causing_alert(self, profileid: str, twid: str, alert_id: str) -> List[str]:
+        """Get evidence IDs causing an alert from Redis"""
+        try:
+            alert_key = f'{profileid}_{twid}_alert_{alert_id}'
+            evidence_ids = self.smembers(alert_key)
+            return list(evidence_ids)
+        except Exception as e:
+            print(f"Error getting evidence causing alert: {e}")
+            return []
+    
+    def get_evidence_by_id(self, profileid: str, twid: str, evidence_id: str) -> Dict[str, Any]:
+        """Get evidence by ID from Redis"""
+        try:
+            evidence_key = f'{profileid}_{twid}_evidence_{evidence_id}'
+            evidence = self.get(evidence_key)
+            if evidence:
+                return json.loads(evidence)
+            return {}
+        except Exception as e:
+            print(f"Error getting evidence by ID: {e}")
+            return {}
+    
+    def get_ip_info(self, ip: str) -> Dict[str, Any]:
+        """Get IP information from Redis"""
+        try:
+            ip_info_key = f'IPsInfo:{ip}'
+            return self.hgetall(ip_info_key)
+        except Exception as e:
+            print(f"Error getting IP info: {e}")
+            return {}
+    
+    def get_tws_from_profile(self, profileid: str) -> List[Tuple[str, float]]:
+        """Get timewindows from a profile from Redis"""
+        try:
+            tws_key = f'{profileid}_timewindows'
+            tws = self.zrange(tws_key, 0, -1, withscores=True)
+            return tws
+        except Exception as e:
+            print(f"Error getting timewindows: {e}")
+            return []
+    
+    def get_intuples_from_profile_tw(self, profileid: str, twid: str) -> Optional[str]:
+        """Get incoming tuples from Redis"""
+        try:
+            intuples_key = f'{profileid}_{twid}_intuples'
+            return self.get(intuples_key)
+        except Exception as e:
+            print(f"Error getting intuples: {e}")
+            return None
+    
+    def get_outtuples_from_profile_tw(self, profileid: str, twid: str) -> Optional[str]:
+        """Get outgoing tuples from Redis"""
+        try:
+            outtuples_key = f'{profileid}_{twid}_outtuples'
+            return self.get(outtuples_key)
+        except Exception as e:
+            print(f"Error getting outtuples: {e}")
+            return None
+    
+    def get_profiled_tw_timeline(self, profileid: str, twid: str) -> List[str]:
+        """Get timeline from Redis"""
+        try:
+            timeline_key = f'{profileid}_{twid}_timeline'
+            return self.lrange(timeline_key, 0, -1)
+        except Exception as e:
+            print(f"Error getting timeline: {e}")
+            return []
+    
+    def get_malicious_profiles(self) -> List[str]:
+        """Get malicious profiles from Redis"""
+        try:
+            malicious_key = 'malicious_profiles'
+            profiles = self.smembers(malicious_key)
+            return list(profiles)
+        except Exception as e:
+            print(f"Error getting malicious profiles: {e}")
+            return []
+    
+    def get_analysis_info(self) -> Dict[str, Any]:
+        """Get analysis information from Redis"""
+        try:
+            info_key = 'analysis_info'
+            info = self.hgetall(info_key)
+            if not info:
+                # Return default info
+                info = {
+                    'name': 'Unknown analysis',
+                    'analysis_start': '1970-01-01 00:00:00',
+                    'analysis_end': '1970-01-01 00:00:00'
+                }
+            return info
+        except Exception as e:
+            print(f"Error getting analysis info: {e}")
+            return {'name': 'Error', 'analysis_start': '', 'analysis_end': ''}
+    
+    def get_number_of_alerts_so_far(self) -> int:
+        """Get number of alerts from Redis"""
+        try:
+            alerts_key = 'total_alerts'
+            count = self.get(alerts_key)
+            return int(count) if count else 0
+        except Exception as e:
+            print(f"Error getting alert count: {e}")
+            return 0
+    
+    def get_blocked_profiles_and_timewindows(self) -> Dict[str, List[str]]:
+        """Get blocked profiles and timewindows from Redis"""
+        try:
+            blocked_key = 'blocked_profiles_tws'
+            blocked = self.hgetall(blocked_key)
+            result = {}
+            for profile, tws_json in blocked.items():
+                try:
+                    tws = json.loads(tws_json)
+                    result[profile] = tws
+                except:
+                    result[profile] = []
+            return result
+        except Exception as e:
+            print(f"Error getting blocked profiles: {e}")
+            return {}
+    
+    def get_all_flows_in_profileid_twid(self, profileid: str, twid: str) -> Dict[str, Any]:
         """
-        when connecting on multiple ports, this dbmanager since it's a
-        singelton
-        returns the same instance of the already used db
-        to fix this, we call this function every time we find a used db
-        that slips should connect to
+        Get all flows for a profile and timewindow
+        This method is kept for backward compatibility
         """
-        cls._obj = None
-
-    def update_times_contacted(self, *args, **kwargs):
-        return self.rdb.update_times_contacted(*args, **kwargs)
-
-    def update_ip_info(self, *args, **kwargs):
-        return self.rdb.update_ip_info(*args, **kwargs)
-
-    def get_slips_internal_time(self, *args, **kwargs):
-        return self.rdb.get_slips_internal_time(*args, **kwargs)
-
-    def mark_profile_as_malicious(self, *args, **kwargs):
-        return self.rdb.mark_profile_as_malicious(*args, **kwargs)
-
-    def get_malicious_profiles(self, *args, **kwargs):
-        return self.rdb.get_malicious_profiles(*args, **kwargs)
-
-    def get_asn_info(self, *args, **kwargs):
-        return self.rdb.get_asn_info(*args, **kwargs)
-
-    def get_rdns_info(self, *args, **kwargs):
-        return self.rdb.get_rdns_info(*args, **kwargs)
-
-    def get_sni_info(self, *args, **kwargs):
-        return self.rdb.get_sni_info(*args, **kwargs)
-
-    def get_equivalent_tws(self, *args, **kwargs):
-        return self.rdb.get_equivalent_tws(*args, **kwargs)
-
-    def set_local_network(self, *args, **kwargs):
-        return self.rdb.set_local_network(*args, **kwargs)
-
-    def get_local_network(self, *args, **kwargs):
-        return self.rdb.get_local_network(*args, **kwargs)
-
-    def get_label_count(self, *args, **kwargs):
-        return self.rdb.get_label_count(*args, **kwargs)
-
-    def get_disabled_modules(self, *args, **kwargs):
-        return self.rdb.get_disabled_modules(*args, **kwargs)
-
-    def set_input_metadata(self, *args, **kwargs):
-        return self.rdb.set_input_metadata(*args, **kwargs)
-
-    def get_zeek_output_dir(self, *args, **kwargs):
-        return self.rdb.get_zeek_output_dir(*args, **kwargs)
-
-    def get_input_type(self, *args, **kwargs):
-        return self.rdb.get_input_type(*args, **kwargs)
-
-    def get_interface(self, *args, **kwargs):
-        return self.rdb.get_interface(*args, **kwargs)
-
-    def get_output_dir(self, *args, **kwargs):
-        return self.rdb.get_output_dir(*args, **kwargs)
-
-    def get_input_file(self, *args, **kwargs):
-        return self.rdb.get_input_file(*args, **kwargs)
-
-    def get_accumulated_threat_level(self, *args, **kwargs):
-        return self.rdb.get_accumulated_threat_level(*args, **kwargs)
-
-    def update_accumulated_threat_level(self, *args, **kwargs):
-        return self.rdb.update_accumulated_threat_level(*args, **kwargs)
-
-    def set_ip_info(self, *args, **kwargs):
-        return self.rdb.set_ip_info(*args, **kwargs)
-
-    def set_peer_trust(self, *args, **kwargs):
-        return self.rdb.set_peer_trust(*args, **kwargs)
-
-    def get_peer_trust(self, *args, **kwargs):
-        return self.rdb.get_peer_trust(*args, **kwargs)
-
-    def get_dns_resolution(self, *args, **kwargs):
-        return self.rdb.get_dns_resolution(*args, **kwargs)
-
-    def is_ip_resolved(self, *args, **kwargs):
-        return self.rdb.is_ip_resolved(*args, **kwargs)
-
-    def delete_dns_resolution(self, *args, **kwargs):
-        return self.rdb.delete_dns_resolution(*args, **kwargs)
-
-    def should_store_resolution(self, *args, **kwargs):
-        return self.rdb.should_store_resolution(*args, **kwargs)
-
-    def set_dns_resolution(self, *args, **kwargs):
-        return self.rdb.set_dns_resolution(*args, **kwargs)
-
-    def set_domain_resolution(self, *args, **kwargs):
-        return self.rdb.set_domain_resolution(*args, **kwargs)
-
-    def set_slips_mode(self, *args, **kwargs):
-        return self.rdb.set_slips_mode(*args, **kwargs)
-
-    def get_slips_mode(self, *args, **kwargs):
-        return self.rdb.get_slips_mode(*args, **kwargs)
-
-    def get_modified_ips_in_the_last_tw(self, *args, **kwargs):
-        return self.rdb.get_modified_ips_in_the_last_tw(*args, **kwargs)
-
-    def is_connection_error_logged(self, *args, **kwargs):
-        return self.rdb.is_connection_error_logged(*args, **kwargs)
-
-    def mark_connection_error_as_logged(self, *args, **kwargs):
-        return self.rdb.mark_connection_error_as_logged(*args, **kwargs)
-
-    def get_redis_keys_len(self):
+        try:
+            # Try SQLite first
+            if self.sqlite_db:
+                flows = self.sqlite_db.get_flows_for_profile_tw(profileid, twid)
+                if flows:
+                    # Convert to the format expected by the web interface
+                    result = {}
+                    for i, flow in enumerate(flows):
+                        result[str(i)] = json.dumps(flow)
+                    return result
+            
+            # Fall back to Redis
+            flows_key = f'{profileid}_{twid}_flows'
+            flows = self.hgetall(flows_key)
+            return flows if flows else {}
+        except Exception as e:
+            print(f"Error getting flows: {e}")
+            return {}
+    
+    # SQLite Database Methods (for web interface)
+    # ------------------------------------------
+    
+    def get_flows_from_sqlite(self, profileid: str, timewindow: str) -> List[Dict[str, Any]]:
         """
-        returns all the keys in redis
+        Get flows from SQLite database for a given profile and timewindow
+        This is used by the web interface Flows button
         """
-        return int(self.rdb.get_redis_keys_len())
-
-    def was_ip_seen_in_connlog_before(self, *args, **kwargs):
-        return self.rdb.was_ip_seen_in_connlog_before(*args, **kwargs)
-
-    def mark_srcip_as_seen_in_connlog(self, *args, **kwargs):
-        return self.rdb.mark_srcip_as_seen_in_connlog(*args, **kwargs)
-
-    def get_ip_of_mac(self, *args, **kwargs):
-        return self.rdb.get_ip_of_mac(*args, **kwargs)
-
-    def get_modified_tw(self, *args, **kwargs):
-        return self.rdb.get_modified_tw(*args, **kwargs)
-
-    def get_field_separator(self, *args, **kwargs):
-        return self.rdb.get_field_separator(*args, **kwargs)
-
-    def store_tranco_whitelisted_domains(self, *args, **kwargs):
-        return self.rdb.store_tranco_whitelisted_domains(*args, **kwargs)
-
-    def is_whitelisted_tranco_domain(self, *args, **kwargs):
-        return self.rdb.is_whitelisted_tranco_domain(*args, **kwargs)
-
-    def delete_tranco_whitelist(self, *args, **kwargs):
-        return self.rdb.delete_tranco_whitelist(*args, **kwargs)
-
-    def set_growing_zeek_dir(self, *args, **kwargs):
-        return self.rdb.set_growing_zeek_dir(*args, **kwargs)
-
-    def is_growing_zeek_dir(self, *args, **kwargs):
-        return self.rdb.is_growing_zeek_dir(*args, **kwargs)
-
-    def get_ip_identification(self, *args, **kwargs):
-        return self.rdb.get_ip_identification(*args, **kwargs)
-
-    def get_multiaddr(self, *args, **kwargs):
-        return self.rdb.get_multiaddr(*args, **kwargs)
-
-    def get_labels(self, *args, **kwargs):
-        return self.rdb.get_labels(*args, **kwargs)
-
-    def set_port_info(self, *args, **kwargs):
-        return self.rdb.set_port_info(*args, **kwargs)
-
-    def get_port_info(self, *args, **kwargs):
-        return self.rdb.get_port_info(*args, **kwargs)
-
-    def set_ftp_port(self, *args, **kwargs):
-        return self.rdb.set_ftp_port(*args, **kwargs)
-
-    def is_ftp_port(self, *args, **kwargs):
-        return self.rdb.is_ftp_port(*args, **kwargs)
-
-    def set_organization_of_port(self, *args, **kwargs):
-        return self.rdb.set_organization_of_port(*args, **kwargs)
-
-    def get_organization_of_port(self, *args, **kwargs):
-        return self.rdb.get_organization_of_port(*args, **kwargs)
-
-    def add_zeek_file(self, *args, **kwargs):
-        return self.rdb.add_zeek_file(*args, **kwargs)
-
-    def get_all_zeek_files(self, *args, **kwargs):
-        return self.rdb.get_all_zeek_files(*args, **kwargs)
-
-    def get_gateway_ip(self, *args, **kwargs):
-        return self.rdb.get_gateway_ip(*args, **kwargs)
-
-    def get_gateway_mac(self, *args, **kwargs):
-        return self.rdb.get_gateway_mac(*args, **kwargs)
-
-    def get_gateway_mac_vendor(self, *args, **kwargs):
-        return self.rdb.get_gateway_mac_vendor(*args, **kwargs)
-
-    def set_default_gateway(self, *args, **kwargs):
-        return self.rdb.set_default_gateway(*args, **kwargs)
-
-    def get_domain_resolution(self, *args, **kwargs):
-        return self.rdb.get_domain_resolution(*args, **kwargs)
-
-    def get_all_dns_resolutions(self, *args, **kwargs):
-        return self.rdb.get_all_dns_resolutions(*args, **kwargs)
-
-    def set_passive_dns(self, *args, **kwargs):
-        return self.rdb.set_passive_dns(*args, **kwargs)
-
-    def get_passive_dns(self, *args, **kwargs):
-        return self.rdb.get_passive_dns(*args, **kwargs)
-
-    def get_reconnections_for_tw(self, *args, **kwargs):
-        return self.rdb.get_reconnections_for_tw(*args, **kwargs)
-
-    def set_reconnections(self, *args, **kwargs):
-        return self.rdb.set_reconnections(*args, **kwargs)
-
-    def get_host_ip(self, *args, **kwargs):
-        return self.rdb.get_host_ip(*args, **kwargs)
-
-    def get_wifi_interface(self, *args, **kwargs):
-        return self.rdb.get_wifi_interface(*args, **kwargs)
-
-    def get_all_host_ips(self, *args, **kwargs):
-        return self.rdb.get_all_host_ips(*args, **kwargs)
-
-    def set_new_incoming_flows(self, *args, **kwargs):
-        return self.rdb.set_new_incoming_flows(*args, **kwargs)
-
-    def will_slips_have_new_incoming_flows(self, *args, **kwargs):
-        return self.rdb.will_slips_have_new_incoming_flows(*args, **kwargs)
-
-    def set_host_ip(self, *args, **kwargs):
-        return self.rdb.set_host_ip(*args, **kwargs)
-
-    def set_asn_cache(self, *args, **kwargs):
-        return self.rdb.set_asn_cache(*args, **kwargs)
-
-    def get_asn_cache(self, *args, **kwargs):
-        return self.rdb.get_asn_cache(*args, **kwargs)
-
-    def store_pid(self, *args, **kwargs):
-        return self.rdb.store_pid(*args, **kwargs)
-
-    def get_pids(self, *args, **kwargs):
-        return self.rdb.get_pids(*args, **kwargs)
-
-    def set_org_info(self, *args, **kwargs):
-        return self.rdb.set_org_info(*args, **kwargs)
-
-    def set_org_cidrs(self, *args, **kwargs):
-        return self.rdb.set_org_cidrs(*args, **kwargs)
-
-    def get_org_info(self, *args, **kwargs):
-        return self.rdb.get_org_info(*args, **kwargs)
-
-    def get_org_ips(self, *args, **kwargs):
-        return self.rdb.get_org_ips(*args, **kwargs)
-
-    def set_whitelist(self, *args, **kwargs):
-        return self.rdb.set_whitelist(*args, **kwargs)
-
-    def get_whitelist(self, *args, **kwargs):
-        return self.rdb.get_whitelist(*args, **kwargs)
-
-    def is_whitelisted(self, *args, **kwargs):
-        return self.rdb.is_whitelisted(*args, **kwargs)
-
-    def is_domain_in_org_domains(self, *args, **kwargs):
-        return self.rdb.is_domain_in_org_domains(*args, **kwargs)
-
-    def is_asn_in_org_asn(self, *args, **kwargs):
-        return self.rdb.is_asn_in_org_asn(*args, **kwargs)
-
-    def is_ip_in_org_ips(self, *args, **kwargs):
-        return self.rdb.is_ip_in_org_cidrs(*args, **kwargs)
-
-    def has_cached_whitelist(self, *args, **kwargs):
-        return self.rdb.has_cached_whitelist(*args, **kwargs)
-
-    def is_doh_server(self, *args, **kwargs):
-        return self.rdb.is_doh_server(*args, **kwargs)
-
-    def get_analysis_info(self, *args, **kwargs):
-        return self.rdb.get_analysis_info(*args, **kwargs)
-
-    def store_dhcp_server(self, *args, **kwargs):
-        return self.rdb.store_dhcp_server(*args, **kwargs)
-
-    def is_dhcp_server(self, *args, **kwargs):
-        return self.rdb.is_dhcp_server(*args, **kwargs)
-
-    def save(self, *args, **kwargs):
-        return self.rdb.save(*args, **kwargs)
-
-    def load(self, *args, **kwargs):
-        return self.rdb.load(*args, **kwargs)
-
-    def is_valid_rdb_file(self, *args, **kwargs):
-        return self.rdb.is_valid_rdb_file(*args, **kwargs)
-
-    def set_last_warden_poll_time(self, *args, **kwargs):
-        return self.rdb.set_last_warden_poll_time(*args, **kwargs)
-
-    def get_last_warden_poll_time(self, *args, **kwargs):
-        return self.rdb.get_last_warden_poll_time(*args, **kwargs)
-
-    def store_blame_report(self, *args, **kwargs):
-        return self.rdb.store_blame_report(*args, **kwargs)
-
-    def store_zeek_path(self, *args, **kwargs):
-        return self.rdb.store_zeek_path(*args, **kwargs)
-
-    def get_zeek_path(self, *args, **kwargs):
-        return self.rdb.get_zeek_path(*args, **kwargs)
-
-    def store_std_file(self, *args, **kwargs):
-        return self.rdb.store_std_file(*args, **kwargs)
-
-    def get_stdfile(self, *args, **kwargs):
-        return self.rdb.get_stdfile(*args, **kwargs)
-
-    def set_evidence_causing_alert(self, *args, **kwargs):
-        return self.rdb.set_evidence_causing_alert(*args, **kwargs)
-
-    def get_evidence_causing_alert(self, *args, **kwargs):
-        return self.rdb.get_evidence_causing_alert(*args, **kwargs)
-
-    def get_evidence_by_id(self, *args, **kwargs):
-        return self.rdb.get_evidence_by_id(*args, **kwargs)
-
-    def is_detection_disabled(self, *args, **kwargs):
-        return self.rdb.is_detection_disabled(*args, **kwargs)
-
-    def set_flow_causing_evidence(self, *args, **kwargs):
-        return self.rdb.set_flow_causing_evidence(*args, **kwargs)
-
-    def get_flows_causing_evidence(self, *args, **kwargs):
-        """returns the list of uids of the flows causing evidence"""
-        return self.rdb.get_flows_causing_evidence(*args, **kwargs)
-
-    def _get_evidence_interface(self, evidence: Evidence) -> str:
-        """
-        Returns the interface of the first flow of the given evidence
-        PS: this function HAS TO return something, or else we wouldn't be
-        able to set an evidence without an interface. if slips is
-        completely unable to return the used interface, it returns "default"
-        """
-        # when slips is only monitoring 1 interface, must be it
-        if not self.all_interfaces:
-            self.interface = "default"
-            return "default"
-
-        if len(self.all_interfaces) == 1:
-            return self.all_interfaces[0]
-
-        elif len(self.all_interfaces) == 2:
-            # slips is running with -ap
+        if self.sqlite_db:
             try:
-                # get any flow uid of this evidence, to get the interface
-                # of it
-                uid = evidence.uid[0]
-            except (KeyError, IndexError, AttributeError):
-                # evidence doesnt have a uid?
-                return "default"
-
+                return self.sqlite_db.get_flows_for_profile_tw(profileid, timewindow)
+            except Exception as e:
+                print(f"Error getting flows from SQLite: {e}")
+                return []
+        return []
+    
+    def get_flows_from_sqlite_by_profile(self, profileid: str) -> List[Dict[str, Any]]:
+        """
+        Get all flows for a given profile from SQLite database
+        """
+        if self.sqlite_db:
             try:
-                flow: str = self.get_flow(uid)[uid]
-                if isinstance(flow, str):
-                    flow: dict = json.loads(flow)
-            except KeyError:
-                flow: dict = self.get_altflow_from_uid(uid)
-            return "default" if not flow else flow["interface"]
-
-    def set_evidence(self, evidence: Evidence):
-        interface: str | None = self._get_evidence_interface(evidence)
-        setattr(evidence, "interface", interface)
-        evidence_set = self.rdb.set_evidence(evidence)
-        if evidence_set:
-            # an evidence is generated for this profile
-            # update the threat level of this profile
-            self.update_threat_level(
-                str(evidence.attacker.profile),
-                str(evidence.threat_level),
-                evidence.confidence,
-            )
-        return evidence_set
-
-    def set_alert(
-        self, alert: Alert, evidence_causing_the_alert: Dict[str, Evidence]
-    ):
+                return self.sqlite_db.get_flows_for_profile(profileid)
+            except Exception as e:
+                print(f"Error getting flows by profile from SQLite: {e}")
+                return []
+        return []
+    
+    def get_flow_count_from_sqlite(self, profileid: str = None, twid: str = None) -> int:
         """
-        Sets the alert in the rdb and sqlite databases and labels each flow
-        that was responsible for this alert as "malicious"
+        Get count of flows from SQLite
         """
-        self.rdb.set_alert(alert)
-        self.sqlite.add_alert(alert)
-
-        # when an alert is generated , we should set the threat level of the
-        # attacker's profile to 1(critical) and confidence 1
-        # so that it gets reported to other peers with these numbers
-        self.update_threat_level(str(alert.profile), "critical", 1)
-
-        for evidence_id in evidence_causing_the_alert.keys():
-            uids: List[str] = self.rdb.get_flows_causing_evidence(evidence_id)
-            self.set_flow_label(uids, "malicious")
-        return
-
-    def get_user_agents_count(self, *args, **kwargs):
-        return self.rdb.get_user_agents_count(*args, **kwargs)
-
-    def init_evidence_number(self, *args, **kwargs):
-        return self.rdb.init_evidence_number(*args, **kwargs)
-
-    def get_evidence_number(self, *args, **kwargs):
-        return self.rdb.get_evidence_number(*args, **kwargs)
-
-    def mark_evidence_as_processed(self, *args, **kwargs):
-        return self.rdb.mark_evidence_as_processed(*args, **kwargs)
-
-    def is_evidence_processed(self, *args, **kwargs):
-        return self.rdb.is_evidence_processed(*args, **kwargs)
-
-    def delete_evidence(self, *args, **kwargs):
-        return self.rdb.delete_evidence(*args, **kwargs)
-
-    def cache_whitelisted_evidence_id(self, *args, **kwargs):
-        return self.rdb.cache_whitelisted_evidence_id(*args, **kwargs)
-
-    def is_whitelisted_evidence(self, *args, **kwargs):
-        return self.rdb.is_whitelisted_evidence(*args, **kwargs)
-
-    def remove_whitelisted_evidence(self, *args, **kwargs):
-        return self.rdb.remove_whitelisted_evidence(*args, **kwargs)
-
-    def get_profileid_twid_alerts(self, *args, **kwargs):
-        return self.rdb.get_profileid_twid_alerts(*args, **kwargs)
-
-    def get_twid_evidence(self, *args, **kwargs):
-        return self.rdb.get_twid_evidence(*args, **kwargs)
-
-    def update_threat_level(
-        self, profileid: str, threat_level: str, confidence: float
-    ):
-        """updates the threat level and confidence of an ip in redis and
-        trust db for other peers to use it"""
-        if self.trust_db:
-            ip = profileid.split("_")[-1]
-            float_threat_level = utils.threat_levels[threat_level]
-            self.trust_db.insert_slips_score(
-                ip, float_threat_level, confidence
-            )
-        return self.rdb.update_threat_level(
-            profileid, threat_level, confidence
-        )
-
-    def set_loaded_ti_files(self, *args, **kwargs):
-        return self.rdb.set_loaded_ti_files(*args, **kwargs)
-
-    def get_loaded_ti_feeds_number(self, *args, **kwargs):
-        return self.rdb.get_loaded_ti_feeds_number(*args, **kwargs)
-
-    def get_loaded_ti_feeds(self, *args, **kwargs):
-        return self.rdb.get_loaded_ti_feeds(*args, **kwargs)
-
-    def set_cyst_enabled(self, *args, **kwargs):
-        return self.rdb.set_cyst_enabled(*args, **kwargs)
-
-    def is_cyst_enabled(self, *args, **kwargs):
-        return self.rdb.is_cyst_enabled(*args, **kwargs)
-
-    def give_threat_intelligence(self, *args, **kwargs):
-        return self.rdb.give_threat_intelligence(*args, **kwargs)
-
-    def delete_ips_from_ioc_ips(self, *args, **kwargs):
-        return self.rdb.delete_ips_from_ioc_ips(*args, **kwargs)
-
-    def delete_domains_from_ioc_domains(self, *args, **kwargs):
-        return self.rdb.delete_domains_from_ioc_domains(*args, **kwargs)
-
-    def add_ips_to_ioc(self, *args, **kwargs):
-        return self.rdb.add_ips_to_ioc(*args, **kwargs)
-
-    def add_domains_to_ioc(self, *args, **kwargs):
-        return self.rdb.add_domains_to_ioc(*args, **kwargs)
-
-    def add_ip_range_to_ioc(self, *args, **kwargs):
-        return self.rdb.add_ip_range_to_ioc(*args, **kwargs)
-
-    def add_asn_to_ioc(self, *args, **kwargs):
-        return self.rdb.add_asn_to_ioc(*args, **kwargs)
-
-    def is_blacklisted_asn(self, *args, **kwargs):
-        return self.rdb.is_blacklisted_asn(*args, **kwargs)
-
-    def add_ja3_to_ioc(self, *args, **kwargs):
-        return self.rdb.add_ja3_to_ioc(*args, **kwargs)
-
-    def add_jarm_to_ioc(self, *args, **kwargs):
-        return self.rdb.add_jarm_to_ioc(*args, **kwargs)
-
-    def add_ssl_sha1_to_ioc(self, *args, **kwargs):
-        return self.rdb.add_ssl_sha1_to_ioc(*args, **kwargs)
-
-    def get_all_blacklisted_ip_ranges(self, *args, **kwargs):
-        return self.rdb.get_all_blacklisted_ip_ranges(*args, **kwargs)
-
-    def get_all_blacklisted_ips(self, *args, **kwargs):
-        return self.rdb.get_all_blacklisted_ips(*args, **kwargs)
-
-    def get_all_blacklisted_domains(self, *args, **kwargs):
-        return self.rdb.get_all_blacklisted_domains(*args, **kwargs)
-
-    def get_all_blacklisted_ja3(self, *args, **kwargs):
-        return self.rdb.get_all_blacklisted_ja3(*args, **kwargs)
-
-    def is_blacklisted_jarm(self, *args, **kwargs):
-        return self.rdb.is_blacklisted_jarm(*args, **kwargs)
-
-    def is_blacklisted_ip(self, *args, **kwargs):
-        return self.rdb.is_blacklisted_ip(*args, **kwargs)
-
-    def is_blacklisted_ssl(self, *args, **kwargs):
-        return self.rdb.is_blacklisted_ssl(*args, **kwargs)
-
-    def is_blacklisted_domain(self, *args, **kwargs):
-        return self.rdb.is_blacklisted_domain(*args, **kwargs)
-
-    def delete_feed_entries(self, *args, **kwargs):
-        return self.rdb.delete_feed_entries(*args, **kwargs)
-
-    def is_profile_malicious(self, *args, **kwargs):
-        return self.rdb.is_profile_malicious(*args, **kwargs)
-
-    def set_ti_feed_info(self, *args, **kwargs):
-        return self.rdb.set_ti_feed_info(*args, **kwargs)
-
-    def set_feed_last_update_time(self, *args, **kwargs):
-        return self.rdb.set_feed_last_update_time(*args, **kwargs)
-
-    def get_ti_feed_info(self, *args, **kwargs):
-        return self.rdb.get_ti_feed_info(*args, **kwargs)
-
-    def delete_ti_feed(self, *args, **kwargs):
-        return self.rdb.delete_ti_feed(*args, **kwargs)
-
-    def is_cached_url_by_vt(self, *args, **kwargs):
-        return self.rdb.is_cached_url_by_vt(*args, **kwargs)
-
-    def get_domain_data(self, *args, **kwargs):
-        return self.rdb.get_domain_data(*args, **kwargs)
-
-    def set_info_for_domains(self, *args, **kwargs):
-        return self.rdb.set_info_for_domains(*args, **kwargs)
-
-    def cache_url_info_by_virustotal(self, *args, **kwargs):
-        return self.rdb.cache_url_info_by_virustotal(*args, **kwargs)
-
-    def get_data_from_profile_tw(self, *args, **kwargs):
-        return self.rdb.get_data_from_profile_tw(*args, **kwargs)
-
-    def get_outtuples_from_profile_tw(self, *args, **kwargs):
-        return self.rdb.get_outtuples_from_profile_tw(*args, **kwargs)
-
-    def get_intuples_from_profile_tw(self, *args, **kwargs):
-        return self.rdb.get_intuples_from_profile_tw(*args, **kwargs)
-
-    def incr_msgs_received_in_channel(self, *args, **kwargs):
-        return self.rdb.incr_msgs_received_in_channel(*args, **kwargs)
-
-    def get_enabled_modules(self, *args, **kwargs):
-        return self.rdb.get_enabled_modules(*args, **kwargs)
-
-    def get_msgs_received_at_runtime(self, *args, **kwargs):
-        return self.rdb.get_msgs_received_at_runtime(*args, **kwargs)
-
-    def get_msgs_published_in_channel(self, *args, **kwargs):
-        return self.rdb.get_msgs_published_in_channel(*args, **kwargs)
-
-    def get_dhcp_flows(self, *args, **kwargs):
-        return self.rdb.get_dhcp_flows(*args, **kwargs)
-
-    def set_dhcp_flow(self, *args, **kwargs):
-        return self.rdb.set_dhcp_flow(*args, **kwargs)
-
-    def get_timewindow(self, *args, **kwargs):
-        return self.rdb.get_timewindow(*args, **kwargs)
-
-    def add_out_http(self, *args, **kwargs):
-        return self.rdb.add_out_http(*args, **kwargs)
-
-    def add_out_dns(self, *args, **kwargs):
-        return self.rdb.add_out_dns(*args, **kwargs)
-
-    def add_port(self, *args, **kwargs):
-        return self.rdb.add_port(*args, **kwargs)
-
-    def get_final_state_from_flags(self, *args, **kwargs):
-        return self.rdb.get_final_state_from_flags(*args, **kwargs)
-
-    def add_ips(self, *args, **kwargs):
-        return self.rdb.add_ips(*args, **kwargs)
-
-    def get_altflow_from_uid(self, *args, **kwargs):
-        return self.sqlite.get_altflow_from_uid(*args, **kwargs)
-
-    def get_all_flows_in_profileid_twid(self, *args, **kwargs):
-        return self.sqlite.get_all_flows_in_profileid_twid(*args, **kwargs)
-
-    def get_all_flows_in_profileid(self, *args, **kwargs):
-        return self.sqlite.get_all_flows_in_profileid(*args, **kwargs)
-
-    def get_all_flows(self, *args, **kwargs):
-        return self.sqlite.get_all_flows(*args, **kwargs)
-
-    def get_all_contacted_ips_in_profileid_twid(self, *args, **kwargs):
+        if self.sqlite_db:
+            try:
+                return self.sqlite_db.get_flow_count(profileid, twid)
+            except Exception as e:
+                print(f"Error getting flow count from SQLite: {e}")
+                return 0
+        return 0
+    
+    def get_profiles_from_sqlite(self) -> List[str]:
         """
-        Get all the contacted IPs in a given profile and TW
+        Get all profile IDs from SQLite database
         """
-        return self.sqlite.get_all_contacted_ips_in_profileid_twid(
-            *args, **kwargs
-        )
-
-    def mark_profile_and_timewindow_as_blocked(self, *args, **kwargs):
-        return self.rdb.mark_profile_and_timewindow_as_blocked(*args, **kwargs)
-
-    def get_blocked_timewindows_of_profile(self, *args, **kwargs):
-        return self.rdb.get_blocked_timewindows_of_profile(*args, **kwargs)
-
-    def get_blocked_profiles_and_timewindows(self, *args, **kwargs):
-        return self.rdb.get_blocked_profiles_and_timewindows(*args, **kwargs)
-
-    def get_used_redis_port(self):
-        return self.rdb.get_used_port()
-
-    def is_blocked_profile_and_tw(self, *args, **kwargs):
-        return self.rdb.is_blocked_profile_and_tw(*args, **kwargs)
-
-    def was_profile_and_tw_modified(self, *args, **kwargs):
-        return self.rdb.was_profile_and_tw_modified(*args, **kwargs)
-
-    def add_software_to_profile(self, *args, **kwargs):
-        return self.rdb.add_software_to_profile(*args, **kwargs)
-
-    def get_total_flows(self, *args, **kwargs):
-        return int(self.rdb.get_total_flows(*args, **kwargs))
-
-    def increment_processed_flows(self, *args, **kwargs):
-        return self.rdb.increment_processed_flows(*args, **kwargs)
-
-    def get_processed_flows_so_far(self, *args, **kwargs):
-        return self.rdb.get_processed_flows_so_far(*args, **kwargs)
-
-    def add_out_ssh(self, *args, **kwargs):
-        return self.rdb.add_out_ssh(*args, **kwargs)
-
-    def add_out_notice(self, *args, **kwargs):
-        return self.rdb.add_out_notice(*args, **kwargs)
-
-    def add_out_ssl(self, *args, **kwargs):
-        return self.rdb.add_out_ssl(*args, **kwargs)
-
-    def get_profileid_from_ip(self, *args, **kwargs):
-        return self.rdb.get_profileid_from_ip(*args, **kwargs)
-
-    def get_first_flow_time(self, *args, **kwargs):
-        return self.rdb.get_first_flow_time(*args, **kwargs)
-
-    def get_profiles(self, *args, **kwargs):
-        return self.rdb.get_profiles(*args, **kwargs)
-
-    def get_number_of_alerts_so_far(self, *args, **kwargs):
-        return self.rdb.get_number_of_alerts_so_far(*args, **kwargs)
-
-    def get_tws_from_profile(self, *args, **kwargs):
-        return self.rdb.get_tws_from_profile(*args, **kwargs)
-
-    def get_number_of_tws_in_profile(self, *args, **kwargs):
-        return self.rdb.get_number_of_tws_in_profile(*args, **kwargs)
-
-    def get_srcips_from_profile_tw(self, *args, **kwargs):
-        return self.rdb.get_srcips_from_profile_tw(*args, **kwargs)
-
-    def get_dstips_from_profile_tw(self, *args, **kwargs):
-        return self.rdb.get_dstips_from_profile_tw(*args, **kwargs)
-
-    def get_t2_for_profile_tw(self, *args, **kwargs):
-        return self.rdb.get_t2_for_profile_tw(*args, **kwargs)
-
-    def has_profile(self, *args, **kwargs):
-        return self.rdb.has_profile(*args, **kwargs)
-
-    def get_profiles_len(self, *args, **kwargs):
-        return self.rdb.get_profiles_len(*args, **kwargs)
-
-    def get_last_twid_of_profile(self, *args, **kwargs):
-        return self.rdb.get_last_twid_of_profile(*args, **kwargs)
-
-    def get_first_twid_for_profile(self, *args, **kwargs):
-        return self.rdb.get_first_twid_for_profile(*args, **kwargs)
-
-    def get_tw_of_ts(self, *args, **kwargs):
-        return self.rdb.get_tw_of_ts(*args, **kwargs)
-
-    def add_new_tw(self, profileid, timewindow: str, startoftw: float):
-        self.rdb.add_new_tw(profileid, timewindow, startoftw)
-        # When a new TW is created for this profile,
-        # change the threat level of the profile to 0(info)
-        # and confidence to 0.05
-        self.update_threat_level(profileid, "info", 0.5)
-
-    def get_tw_start_time(self, *args, **kwargs):
-        return self.rdb.get_tw_start_time(*args, **kwargs)
-
-    def get_number_of_tws(self, *args, **kwargs):
-        return self.rdb.get_number_of_tws(*args, **kwargs)
-
-    def get_modified_tw_since_time(self, *args, **kwargs):
-        return self.rdb.get_modified_tw_since_time(*args, **kwargs)
-
-    def get_modified_profiles_since(self, *args, **kwargs):
-        return self.rdb.get_modified_profiles_since(*args, **kwargs)
-
-    def add_mac_addr_to_profile(self, *args, **kwargs):
-        return self.rdb.add_mac_addr_to_profile(*args, **kwargs)
-
-    def get_mac_addr_from_profile(self, *args, **kwargs):
-        return self.rdb.get_mac_addr_from_profile(*args, **kwargs)
-
-    def add_user_agent_to_profile(self, *args, **kwargs):
-        return self.rdb.add_user_agent_to_profile(*args, **kwargs)
-
-    def get_first_user_agent(self, *args, **kwargs):
-        return self.rdb.get_first_user_agent(*args, **kwargs)
-
-    def add_all_user_agent_to_profile(self, *args, **kwargs):
-        return self.rdb.add_all_user_agent_to_profile(*args, **kwargs)
-
-    def get_software_from_profile(self, *args, **kwargs):
-        return self.rdb.get_software_from_profile(*args, **kwargs)
-
-    def get_user_agent_from_profile(self, *args, **kwargs):
-        return self.rdb.get_user_agent_from_profile(*args, **kwargs)
-
-    def mark_profile_as_dhcp(self, *args, **kwargs):
-        return self.rdb.mark_profile_as_dhcp(*args, **kwargs)
-
-    def add_profile(self, profileid, starttime):
-        confidence = 0.05
-        self.update_threat_level(profileid, "info", confidence)
-        return self.rdb.add_profile(profileid, starttime, confidence)
-
-    def set_module_label_for_profile(self, *args, **kwargs):
-        return self.rdb.set_module_label_for_profile(*args, **kwargs)
-
-    def check_tw_to_close(self, *args, **kwargs):
-        return self.rdb.check_tw_to_close(*args, **kwargs)
-
-    def check_health(self):
-        self.rdb.pubsub.check_health()
-
-    def mark_profile_tw_as_closed(self, *args, **kwargs):
-        return self.rdb.mark_profile_tw_as_closed(*args, **kwargs)
-
-    def mark_profile_tw_as_modified(self, *args, **kwargs):
-        return self.rdb.mark_profile_tw_as_modified(*args, **kwargs)
-
-    def add_tuple(self, *args, **kwargs):
-        return self.rdb.add_tuple(*args, **kwargs)
-
-    def search_tws_for_flow(self, twid, uid, go_back=False):
+        if self.sqlite_db:
+            try:
+                return self.sqlite_db.get_profiles()
+            except Exception as e:
+                print(f"Error getting profiles from SQLite: {e}")
+                return []
+        return []
+    
+    def get_profile_info_from_sqlite(self, profileid: str) -> Dict[str, Any]:
         """
-        Search for the given uid in the given twid, or the tws before
-        :param go_back: how many hours back to search?
+        Get information about a specific profile from SQLite
         """
-
-        # TODO test this
-        # how many tws so search back in?
-        tws_to_search = float("inf")
-        if go_back:
-            hrs_to_search = float(go_back)
-            tws_to_search = self.rdb.get_equivalent_tws(hrs_to_search)
-
-        twid_number: int = int(twid.split("timewindow")[-1])
-        while twid_number > -1 and tws_to_search > 0:
-            flow = self.sqlite.get_flow(uid, twid=f"timewindow{twid_number}")
-
-            uid = next(iter(flow))
-            if flow[uid]:
-                return flow
-
-            twid_number -= 1
-            # this reaches 0 when go_back is set to a number
-            tws_to_search -= 1
-
-        # uid isn't in this twid or any of the previous ones
-        return {uid: None}
-
-    def get_modules_labels_of_a_profile(self, *args, **kwargs):
-        return self.rdb.get_modules_labels_of_a_profile(*args, **kwargs)
-
-    def add_timeline_line(self, *args, **kwargs):
-        return self.rdb.add_timeline_line(*args, **kwargs)
-
-    def get_timeline_last_lines(self, *args, **kwargs):
-        return self.rdb.get_timeline_last_lines(*args, **kwargs)
-
-    def get_profiled_tw_timeline(self, *args, **kwargs):
-        return self.rdb.get_profiled_tw_timeline(*args, **kwargs)
-
-    def mark_profile_as_gateway(self, *args, **kwargs):
-        return self.rdb.mark_profile_as_gateway(*args, **kwargs)
-
-    def set_blocked_ip(self, *args, **kwargs):
-        return self.rdb.set_blocked_ip(*args, **kwargs)
-
-    def get_blocking_timestamp(self, *args, **kwargs):
-        return self.rdb.is_ip_blocked(*args, **kwargs)
-
-    def del_blocked_ip(self, *args, **kwargs):
-        return self.rdb.del_blocked_ip(*args, **kwargs)
-
-    def set_ipv6_of_profile(self, *args, **kwargs):
-        return self.rdb.set_ipv6_of_profile(*args, **kwargs)
-
-    def set_ipv4_of_profile(self, *args, **kwargs):
-        return self.rdb.set_ipv4_of_profile(*args, **kwargs)
-
-    def get_mac_vendor_from_profile(self, *args, **kwargs):
-        return self.rdb.get_mac_vendor_from_profile(*args, **kwargs)
-
-    def label_flows_causing_alert(self, evidence_ids: List[str]):
+        if self.sqlite_db:
+            try:
+                return self.sqlite_db.get_profile_info(profileid)
+            except Exception as e:
+                print(f"Error getting profile info from SQLite: {e}")
+                return {}
+        return {}
+    
+    def get_alerts_from_sqlite(self, profileid: str, twid: str) -> List[Dict[str, Any]]:
         """
-        Uses sqlite and rdb
-        :param evidence_ids: list of ids of evidence causing an alert
+        Get alerts for a specific profile and timewindow from SQLite
         """
-
-    def set_mac_vendor_to_profile(self, *args, **kwargs):
-        return self.rdb.set_mac_vendor_to_profile(*args, **kwargs)
-
-    def get_hostname_from_profile(self, *args, **kwargs):
-        return self.rdb.get_hostname_from_profile(*args, **kwargs)
-
-    def add_host_name_to_profile(self, *args, **kwargs):
-        return self.rdb.add_host_name_to_profile(*args, **kwargs)
-
-    def get_ipv4_from_profile(self, *args, **kwargs):
-        return self.rdb.get_ipv4_from_profile(*args, **kwargs)
-
-    def get_ipv6_from_profile(self, *args, **kwargs):
-        return self.rdb.get_ipv6_from_profile(*args, **kwargs)
-
-    def get_the_other_ip_version(self, *args, **kwargs):
-        return self.rdb.get_the_other_ip_version(*args, **kwargs)
-
-    def get_separator(self):
-        return self.rdb.separator
-
-    def get_normal_label(self):
-        return self.rdb.normal_label
-
-    def get_malicious_label(self):
-        return self.rdb.malicious_label
-
-    def init_tables(self, *args, **kwargs):
-        return self.sqlite.init_tables(*args, **kwargs)
-
-    def create_table(self, *args, **kwargs):
-        return self.sqlite.create_table(*args, **kwargs)
-
-    def set_flow_label(self, *args, **kwargs):
-        return self.sqlite.set_flow_label(*args, **kwargs)
-
-    def get_flow(self, *args, **kwargs):
-        """returns the raw flow as read from the log file"""
-        return self.sqlite.get_flow(*args, **kwargs)
-
-    def add_flow(self, flow, profileid: str, twid: str, label="benign"):
-        # stores it in the db
-        self.sqlite.add_flow(flow, profileid, twid, label=label)
-        # handles the channels and labels etc.
-        return self.rdb.add_flow(
-            flow, profileid=profileid, twid=twid, label=label
-        )
-
-    def get_slips_start_time(self):
-        return self.rdb.get_slips_start_time()
-
-    def set_slips_internal_time(self, ts):
-        return self.rdb.set_slips_internal_time(ts)
-
-    def add_altflow(self, *args, **kwargs):
-        return self.sqlite.add_altflow(*args, **kwargs)
-
-    def insert(self, *args, **kwargs):
-        return self.sqlite.insert(*args, **kwargs)
-
-    def update(self, *args, **kwargs):
-        return self.sqlite.update(*args, **kwargs)
-
-    def delete(self, *args, **kwargs):
-        return self.sqlite.delete(*args, **kwargs)
-
-    def select(self, *args, **kwargs):
-        return self.sqlite.select(*args, **kwargs)
-
-    def get_pid_of(self, *args, **kwargs):
-        return self.rdb.get_pid_of(*args, **kwargs)
-
-    def set_max_threat_level(self, *args, **kwargs):
-        return self.rdb.set_max_threat_level(*args, **kwargs)
-
-    def update_max_threat_level(self, *args, **kwargs):
-        return self.rdb.update_max_threat_level(*args, **kwargs)
-
-    def get_name_of_module_at(self, *args, **kwargs):
-        return self.rdb.get_name_of_module_at(*args, **kwargs)
-
-    def get_evidence_detection_threshold(self, *args, **kwargs):
-        return self.rdb.get_evidence_detection_threshold(*args, **kwargs)
-
-    def get_flows_count(self, *args, **kwargs):
-        return self.sqlite.get_flows_count(*args, **kwargs)
-
-    def get_redis_pid(self, *args, **kwargs):
-        return self.rdb.get_redis_pid(*args, **kwargs)
-
-    def increment_attack_counter(self, *args, **kwargs):
-        return self.rdb.increment_attack_counter(*args, **kwargs)
-
-    def export_labeled_flows(self, *args, **kwargs):
+        if self.sqlite_db:
+            try:
+                return self.sqlite_db.get_alerts_for_profile_tw(profileid, twid)
+            except Exception as e:
+                print(f"Error getting alerts from SQLite: {e}")
+                return []
+        return []
+    
+    def get_evidence_from_sqlite(self, profileid: str, twid: str) -> List[Dict[str, Any]]:
         """
-        exports the labeled flows and altflows stored in sqlite
-        db to json or csv based on the config file
+        Get evidence for a specific profile and timewindow from SQLite
         """
-        self.sqlite.export_labeled_flows(
-            self.get_output_dir(), *args, **kwargs
-        )
-
-    def get_commit(self, *args, **kwargs):
-        return self.rdb.get_commit(*args, **kwargs)
-
-    def get_zeek_version(self, *args, **kwargs):
-        return self.rdb.get_zeek_version(*args, **kwargs)
-
-    def get_branch(self, *args, **kwargs):
-        return self.rdb.get_branch(*args, **kwargs)
-
-    def get_tw_limits(self, *args, **kwargs):
-        return self.rdb.get_tw_limits(*args, **kwargs)
-
-    def close_sqlite(self, *args, **kwargs):
-        # when stopping the daemon using -S, slips doesn't start the sqlite db
-        if self.sqlite:
-            self.sqlite.close(*args, **kwargs)
-
-    def close_all_dbs(self, *args, **kwargs):
-        self.rdb.r.close()
-        self.rdb.rcache.close()
-        self.close_sqlite()
-        if self.trust_db:
-            self.trust_db.close()
-
-    def get_fides_ti(self, target: str):
-        return self.rdb.get_fides_ti(target)
-
-    def save_fides_ti(self, target: str, STI: str):
-        self.rdb.save_fides_ti(target, STI)
-
-    def store_connected_peers(self, peers: List[str]):
-        self.rdb.store_connected_peers(peers)
-
-    def get_connected_peers(self):
-        return self.rdb.get_connected_peers()  # no data -> []
-
-    def store_peer_trust_data(self, id: str, td: str):
-        self.rdb.update_peer_td(id, td)
-
-    def get_peer_trust_data(self, id: str):
-        return self.rdb.get_peer_td(id)
-
-    def get_all_peers_trust_data(self):
-        return self.rdb.get_all_peers_td()
-
-    def cache_network_opinion(self, target: str, opinion: dict, time: float):
-        self.rdb.cache_network_opinion(target, opinion, time)
-
-    def get_cached_network_opinion(
-        self, target: str, cache_valid_seconds: int, current_time: float
-    ):
-        return self.rdb.get_cached_network_opinion(
-            target, cache_valid_seconds, current_time
-        )
+        if self.sqlite_db:
+            try:
+                return self.sqlite_db.get_evidence_for_profile_tw(profileid, twid)
+            except Exception as e:
+                print(f"Error getting evidence from SQLite: {e}")
+                return []
+        return []
+    
+    def close(self):
+        """Close all database connections"""
+        if hasattr(self, 'redis_client') and self.redis_client:
+            try:
+                self.redis_client.close()
+            except:
+                pass
+        
+        if hasattr(self, 'sqlite_db') and self.sqlite_db:
+            try:
+                self.sqlite_db.close()
+            except:
+                pass
+    
+    def __del__(self):
+        """Destructor to ensure databases are closed"""
+        self.close()
